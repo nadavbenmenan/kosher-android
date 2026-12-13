@@ -44,8 +44,7 @@ import com.getcapacitor.JSArray;
  * והגיבוי ב-files/backup (נכנס לגיבוי האוטומטי של גוגל) ובתיקיית ההורדות. מיקום ברקע: LocationService.
  */
 @CapacitorPlugin(name = "Phone", permissions = {
-        @Permission(alias = "location", strings = {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}),
-        @Permission(alias = "storage", strings = {Manifest.permission.READ_EXTERNAL_STORAGE})})
+        @Permission(alias = "location", strings = {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION})})
 public class PhonePlugin extends Plugin {
 
     File dir(String sub) { File d = new File(getContext().getFilesDir(), sub); d.mkdirs(); return d; }
@@ -257,43 +256,75 @@ public class PhonePlugin extends Plugin {
         } catch (Exception e) { call.reject(e.getMessage()); }
     }
 
-    /* ---------- גישה לקבצים (מהתבנית): ייבוא רכיבות מאפליקציית האופניים ---------- */
-    boolean filesOk() {
-        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
-        return getPermissionState("storage") == PermissionState.GRANTED;
+    /* ---------- תיקיית הרכיבות: בחירה אחת דרך בורר הקבצים של אנדרואיד (בלי "גישה לכל הקבצים", ש-Play Protect חוסם) ---------- */
+    static final String TREE_KEY = "ridesTree";
+    android.content.SharedPreferences sp() { return getContext().getSharedPreferences("kosher", Context.MODE_PRIVATE); }
+
+    Uri treeUri() {
+        String t = sp().getString(TREE_KEY, null);
+        if (t == null) return null;
+        Uri u = Uri.parse(t);
+        for (android.content.UriPermission p : getContext().getContentResolver().getPersistedUriPermissions())
+            if (p.getUri().equals(u) && p.isReadPermission()) return u;
+        return null;
     }
 
     @PluginMethod
-    public void filesAccess(PluginCall call) { JSObject r = new JSObject(); r.put("granted", filesOk()); call.resolve(r); }
+    public void filesAccess(PluginCall call) { JSObject r = new JSObject(); r.put("granted", treeUri() != null); call.resolve(r); }
 
-    /** אנדרואיד 11 ומעלה: מסך "גישה לכל הקבצים" בהגדרות. לפני כן: בקשת הרשאת אחסון רגילה. */
+    /** פותח את בורר התיקיות של אנדרואיד, בהורדות. התיקייה שנבחרה נשמרת עם הרשאת קריאה קבועה. */
     @PluginMethod
     public void filesAccessAsk(PluginCall call) {
-        if (filesOk()) { filesAccess(call); return; }
-        if (Build.VERSION.SDK_INT >= 30) {
-            Context c = getContext();
-            try {
-                c.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + c.getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            } catch (Exception e) {
-                try { c.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception e2) { call.reject("no settings"); return; }
-            }
-            JSObject r = new JSObject(); r.put("granted", false); r.put("settings", true); call.resolve(r);
-        } else requestPermissionForAlias("storage", call, "filesPermCb");
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        if (Build.VERSION.SDK_INT >= 26) {
+            try { i.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2F" + Uri.encode("אימון אופניים"))); } catch (Exception e) { }
+        }
+        try { startActivityForResult(call, i, "treePicked"); } catch (Exception e) { call.reject("no picker"); }
     }
 
-    @PermissionCallback
-    private void filesPermCb(PluginCall call) { filesAccess(call); }
+    @com.getcapacitor.annotation.ActivityCallback
+    private void treePicked(PluginCall call, androidx.activity.result.ActivityResult res) {
+        if (call == null) return;
+        JSObject r = new JSObject();
+        Intent data = res.getData();
+        if (res.getResultCode() == android.app.Activity.RESULT_OK && data != null && data.getData() != null) {
+            Uri u = data.getData();
+            try {
+                getContext().getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                sp().edit().putString(TREE_KEY, u.toString()).apply();
+            } catch (Exception e) { }
+        }
+        r.put("granted", treeUri() != null);
+        call.resolve(r);
+    }
 
-    /** קריאת קובץ טקסט מתיקיית ההורדות (למשל "אימון אופניים/רכיבות.json"). אין גישה או אין קובץ: text = null. */
+    /** קריאת קובץ טקסט מהתיקייה שנבחרה (לפי שם הקובץ בסוף הנתיב). אין תיקייה או אין קובץ: text = null. */
     @PluginMethod
     public void readDownload(PluginCall call) {
         String rel = call.getString("path", "");
-        if (rel.contains("..")) { call.reject("bad path"); return; }
-        try {
-            File f = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), rel);
-            JSObject r = new JSObject(); r.put("granted", filesOk());
-            r.put("text", filesOk() && f.exists() ? readAll(f) : null);
-            if (f.exists()) r.put("mtime", f.lastModified());
+        String name = rel.substring(rel.lastIndexOf('/') + 1);
+        JSObject r = new JSObject();
+        Uri tree = treeUri();
+        r.put("granted", tree != null);
+        r.put("text", null);
+        if (tree == null) { call.resolve(r); return; }
+        ContentResolver cr = getContext().getContentResolver();
+        String treeDoc = android.provider.DocumentsContract.getTreeDocumentId(tree);
+        Uri kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeDoc);
+        String[] cols = {android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED};
+        try (Cursor c = cr.query(kids, cols, null, null, null)) {
+            while (c != null && c.moveToNext()) {
+                if (!name.equals(c.getString(1))) continue;
+                Uri doc = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
+                try (InputStream in = cr.openInputStream(doc)) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream(); byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                    r.put("text", new String(bo.toByteArray(), StandardCharsets.UTF_8));
+                }
+                r.put("mtime", c.getLong(2));
+                break;
+            }
             call.resolve(r);
         } catch (Exception e) { call.reject(e.toString()); }
     }
