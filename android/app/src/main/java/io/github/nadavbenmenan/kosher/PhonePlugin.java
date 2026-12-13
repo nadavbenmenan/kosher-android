@@ -459,74 +459,48 @@ public class PhonePlugin extends Plugin {
         call.resolve();
     }
 
-    /* ===== מה מתנגן (בקשת נדב 12.12.2026): השיר מספוטיפיי (או כל נגן) למעלה באפליקציה, עם הקודם / עצירה / הבא =====
-       צריך "גישה להתראות" (MediaListener). באפליקציה שלא מהחנות, באנדרואיד 13 ומעלה, קודם: פרטי האפליקציה ← ⋮ ← "התרת הגדרות מוגבלות" */
-    boolean mediaAccess() {
-        return androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(getContext()).contains(getContext().getPackageName());
-    }
-    android.media.session.MediaController mediaNow() {
-        android.media.session.MediaSessionManager m = (android.media.session.MediaSessionManager) getContext().getSystemService(Context.MEDIA_SESSION_SERVICE);
-        java.util.List<android.media.session.MediaController> list = m.getActiveSessions(new android.content.ComponentName(getContext(), MediaListener.class));
-        android.media.session.MediaController any = null;
-        for (android.media.session.MediaController c : list) {
-            if (c.getPackageName().equals(getContext().getPackageName())) continue;
-            android.media.session.PlaybackState st = c.getPlaybackState();
-            if (st != null && st.getState() == android.media.session.PlaybackState.STATE_PLAYING) return c;
-            if (any == null && c.getMetadata() != null) any = c;
-        }
-        return any;
+    /* ===== מה מתנגן (מ-v3): בלי "גישה להתראות", ש-Play Protect חוסם בהתקנה מקובץ =====
+       רואים רק אם מוזיקה מתנגנת (isMusicActive, בלי הרשאה), ושולטים במקשי מדיה (dispatchMediaKeyEvent, בלי הרשאה). אין שם שיר. */
+    static long musicSeen = 0; static boolean musicPausedByUs = false;
+    static final String[] PLAYERS = {"com.spotify.music", "com.google.android.apps.youtube.music", "com.apple.android.music", "deezer.android.app"};
+    String playerPkg() {
+        for (String p : PLAYERS) { try { getContext().getPackageManager().getPackageInfo(p, 0); return p; } catch (Exception ignored) { } }
+        return null;
     }
     @PluginMethod
     public void nowPlaying(PluginCall call) {
-        JSObject r = new JSObject();
+        JSObject r = new JSObject(); r.put("access", true);
         try {
-            if (!mediaAccess()) {   // בלי גישה: רק אם משהו מתנגן עכשיו (לא צריך הרשאה), כדי לבקש את הגישה רק כששיר באמת מתנגן
-                r.put("access", false);
-                android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
-                r.put("active", am != null && am.isMusicActive());
-                call.resolve(r); return;
-            }
-            r.put("access", true);
-            android.media.session.MediaController c = mediaNow();
-            if (c == null || c.getMetadata() == null) { call.resolve(r); return; }
-            android.media.MediaMetadata md = c.getMetadata();
-            android.media.session.PlaybackState st = c.getPlaybackState();
-            String pkg = c.getPackageName(), app = pkg;
-            try { app = getContext().getPackageManager().getApplicationLabel(getContext().getPackageManager().getApplicationInfo(pkg, 0)).toString(); } catch (Exception ignored) { }
-            r.put("pkg", pkg); r.put("app", app);
-            r.put("title", md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE));
-            String ar = md.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
-            r.put("artist", ar != null ? ar : md.getString(android.media.MediaMetadata.METADATA_KEY_ALBUM_ARTIST));
-            r.put("playing", st != null && st.getState() == android.media.session.PlaybackState.STATE_PLAYING);
-            // כמו במסך הנעילה (12.12.2026): מיקום בשיר, אורך, ועטיפת האלבום (רק כשהשיר התחלף: key)
-            r.put("dur", md.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
-            if (st != null) { r.put("pos", st.getPosition()); r.put("speed", (double) st.getPlaybackSpeed()); r.put("at", System.currentTimeMillis() - (android.os.SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime())); }
-            String key = pkg + "|" + md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE) + "|" + ar;
-            r.put("key", key);
-            if (!key.equals(call.getString("artKey", ""))) {
-                android.graphics.Bitmap bm = md.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
-                if (bm == null) bm = md.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
-                if (bm == null) bm = md.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
-                if (bm != null) {
-                    int w = bm.getWidth(), h = bm.getHeight(), side = 240; float k = side / (float) Math.max(w, h);
-                    android.graphics.Bitmap sm = android.graphics.Bitmap.createScaledBitmap(bm, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
-                    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(); sm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, o);
-                    r.put("art", "data:image/jpeg;base64," + android.util.Base64.encodeToString(o.toByteArray(), android.util.Base64.NO_WRAP));
-                } else r.put("art", "");
+            android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            boolean on = am != null && am.isMusicActive();
+            long now = System.currentTimeMillis();
+            if (on) { musicSeen = now; musicPausedByUs = false; }
+            if (on || (musicPausedByUs && now - musicSeen < 30 * 60000)) {   // עצרנו מכאן: הפס נשאר כדי שאפשר יהיה להמשיך
+                String pkg = playerPkg(), app = "הנגן";
+                if (pkg != null) { try { app = getContext().getPackageManager().getApplicationLabel(getContext().getPackageManager().getApplicationInfo(pkg, 0)).toString(); } catch (Exception ignored) { } }
+                r.put("title", on ? "מוזיקה מתנגנת" : "המוזיקה בהשהיה");
+                r.put("playing", on); r.put("app", app); if (pkg != null) r.put("pkg", pkg);
+                r.put("key", "music"); r.put("art", "");
             }
             call.resolve(r);
-        } catch (Exception e) { r.put("access", false); r.put("err", e.getMessage()); call.resolve(r); }
+        } catch (Exception e) { r.put("err", e.getMessage()); call.resolve(r); }
+    }
+    void mediaKey(android.media.AudioManager am, int code) {
+        long t = android.os.SystemClock.uptimeMillis();
+        am.dispatchMediaKeyEvent(new android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_DOWN, code, 0));
+        am.dispatchMediaKeyEvent(new android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_UP, code, 0));
     }
     /** שליטה: act = play | pause | next | prev | open (פותח את הנגן) */
     @PluginMethod
     public void mediaCtl(PluginCall call) {
         try {
-            android.media.session.MediaController c = mediaNow();
-            if (c == null) { call.reject("אין נגן פעיל"); return; }
+            android.media.AudioManager am = (android.media.AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
             String a = call.getString("act", "");
-            android.media.session.MediaController.TransportControls t = c.getTransportControls();
-            if ("play".equals(a)) t.play(); else if ("pause".equals(a)) t.pause(); else if ("next".equals(a)) t.skipToNext(); else if ("prev".equals(a)) t.skipToPrevious();
-            else if ("open".equals(a)) { Intent i = getContext().getPackageManager().getLaunchIntentForPackage(c.getPackageName()); if (i != null) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(i); } }
+            if ("play".equals(a)) { mediaKey(am, android.view.KeyEvent.KEYCODE_MEDIA_PLAY); musicPausedByUs = false; }
+            else if ("pause".equals(a)) { mediaKey(am, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE); musicPausedByUs = true; musicSeen = System.currentTimeMillis(); }
+            else if ("next".equals(a)) mediaKey(am, android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
+            else if ("prev".equals(a)) mediaKey(am, android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+            else if ("open".equals(a)) { String pkg = playerPkg(); Intent i = pkg == null ? null : getContext().getPackageManager().getLaunchIntentForPackage(pkg); if (i != null) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(i); } }
             call.resolve();
         } catch (Exception e) { call.reject(e.getMessage()); }
     }
