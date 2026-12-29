@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions: {contents: write}
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -26,5 +27,12 @@ jobs:
         working-directory: android
         run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
       - run: cp android/app/build/outputs/apk/release/app-release.apk kosher.apk
+      - name: קובץ ההתקנה, לפי מספר הגרסה
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          v=v$(grep -oP 'versionCode \K\d+' android/app/build.gradle)
+          gh release view "$v" >/dev/null 2>&1 || gh release create "$v" --target "$GITHUB_SHA" --title "$v" --notes ""
+          gh release upload "$v" kosher.apk --clobber
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with: {name: kosher-apk, path: kosher.apk, retention-days: 30}
